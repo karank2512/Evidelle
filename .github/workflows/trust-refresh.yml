@@ -11,6 +11,10 @@ on:
     - cron: '23 6 * * 1'
   workflow_dispatch:
 
+concurrency:
+  group: trust-refresh
+  cancel-in-progress: false
+
 permissions:
   contents: write
   pull-requests: write
@@ -18,6 +22,7 @@ permissions:
 jobs:
   refresh:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -25,13 +30,13 @@ jobs:
         run: |
           set -e
           mkdir -p /tmp/trust
-          curl -fsSL --retry 3 \
+          curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 \
             https://raw.githubusercontent.com/c2pa-org/conformance-public/main/trust-list/C2PA-TRUST-LIST.pem \
             -o /tmp/trust/C2PA-TRUST-LIST.pem
-          curl -fsSL --retry 3 \
+          curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 \
             https://raw.githubusercontent.com/c2pa-org/conformance-public/main/trust-list/C2PA-TSA-TRUST-LIST.pem \
             -o /tmp/trust/C2PA-TSA-TRUST-LIST.pem
-          curl -fsSL --retry 3 \
+          curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 \
             https://contentcredentials.org/trust/anchors.pem \
             -o /tmp/trust/C2PA-INTERIM-TRUST-LIST.pem
           for f in /tmp/trust/*.pem; do
@@ -48,27 +53,57 @@ jobs:
               old=$(sha256sum "web/trust/$f" | cut -d' ' -f1)
               new=$(sha256sum "/tmp/trust/$f" | cut -d' ' -f1)
               cp "/tmp/trust/$f" "web/trust/$f"
-              sed -i "s/$old/$new/g" web/PINS.md
               changed=1
               echo "$f: $old -> $new" >> /tmp/trust_changes.txt
             fi
           done
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
 
-      - name: Regenerate trust module and pins
+      - name: Regenerate trust module, pins, and manifest
         if: steps.upd.outputs.changed == '1'
         run: |
-          python3 web/build_trust_module.py --fetched "$(date +%F)"
-          python3 - <<'PY'
-          import hashlib, json, pathlib
+          fetched="$(date -u +%F)"
+          python3 web/build_trust_module.py --fetched "$fetched"
+          FETCHED="$fetched" python3 - <<'PY'
+          import hashlib, json, os, pathlib, re
+
+          fetched = os.environ['FETCHED']
           p = pathlib.Path('web/pins.json')
           pins = json.loads(p.read_text())
-          for rel in ['trust/C2PA-TRUST-LIST.pem', 'trust/C2PA-TSA-TRUST-LIST.pem',
-                      'trust/C2PA-INTERIM-TRUST-LIST.pem']:
-              pins[rel] = hashlib.sha256(pathlib.Path('web', rel).read_bytes()).hexdigest()
+          pems = [
+              'trust/C2PA-TRUST-LIST.pem',
+              'trust/C2PA-TSA-TRUST-LIST.pem',
+              'trust/C2PA-INTERIM-TRUST-LIST.pem',
+          ]
+          counts = {}
+          for rel in pems:
+              raw = pathlib.Path('web', rel).read_bytes()
+              pins[rel] = hashlib.sha256(raw).hexdigest()
+              counts[rel] = raw.count(b'-----BEGIN CERTIFICATE-----')
           p.write_text(json.dumps(pins, indent=2) + '\n')
+
+          pins_md = pathlib.Path('web/PINS.md')
+          md = pins_md.read_text()
+          md, n_hdr = re.subn(
+              r'(## Trust lists \(fetched once, pinned by SHA-256, fetched )\d{4}-\d{2}-\d{2}(\))',
+              lambda m: f'{m.group(1)}{fetched}{m.group(2)}',
+              md,
+          )
+          assert n_hdr == 1, f'Expected exactly 1 trust list heading date in web/PINS.md, got {n_hdr}'
+          for rel in pems:
+              row_pat = re.compile(
+                  r'^(\| `' + re.escape(rel) + r'` \| [^|]+ \| `)[0-9a-f]{64}(` \| )\d+( .*)$',
+                  re.M,
+              )
+              md, n_row = row_pat.subn(
+                  lambda m, h=pins[rel], c=counts[rel]: f'{m.group(1)}{h}{m.group(2)}{c}{m.group(3)}',
+                  md,
+              )
+              assert n_row == 1, f'Expected exactly 1 table row for {rel} in web/PINS.md, got {n_row}'
+          pins_md.write_text(md)
           PY
           python3 web/check_web.py
+          python3 make_manifest.py
 
       - name: Open a pull request
         if: steps.upd.outputs.changed == '1'
@@ -76,11 +111,20 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
-          branch="trust-refresh/$(date +%F)"
+          today="$(date -u +%F)"
+          branch="trust-refresh/$today"
+          existing_pr="$(gh pr list --base main --state open --search "head:trust-refresh/" --json number,headRefName,url --jq '.[0] // empty')"
+          if [ -n "$existing_pr" ]; then
+            echo "::notice::An open trust-refresh PR already exists ($existing_pr); leaving it untouched."
+            exit 0
+          fi
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+            branch="trust-refresh/${today}-${GITHUB_RUN_ID}"
+          fi
           git checkout -b "$branch"
-          git add web/trust web/trust-anchors.js web/pins.json web/PINS.md
+          git add web/trust web/trust-anchors.js web/pins.json web/PINS.md MANIFEST.md
           git -c user.name="github-actions" -c user.email="github-actions@users.noreply.github.com" \
-            commit -m "Re-pin C2PA trust lists ($(date +%F))"
+            commit -m "Re-pin C2PA trust lists ($today)"
           git push origin "$branch"
           {
             echo "The canonical C2PA trust lists changed upstream. This PR re-pins them:"
@@ -88,8 +132,9 @@ jobs:
             cat /tmp/trust_changes.txt 2>/dev/null || echo "(see diff)"
             echo ""
             echo "Done by the scheduled trust-refresh workflow: PEMs re-fetched from the canonical"
-            echo "URLs in web/build_trust_module.py, trust-anchors.js regenerated, web/pins.json and"
-            echo "web/PINS.md updated, check_web.py passing."
+            echo "URLs in web/build_trust_module.py, trust-anchors.js regenerated, web/pins.json,"
+            echo "web/PINS.md (hashes, cert counts, fetched date), and MANIFEST.md updated,"
+            echo "check_web.py passing."
             echo ""
             echo "Not refreshed (manual check if this PR touches the interim list):"
             echo "trust/c2pa-interim-eku-store.cfg comes from c2patool's bundled config — re-run"
@@ -98,4 +143,4 @@ jobs:
             echo "Review the diff before merging: a changed trust list changes what \"Trusted\" means"
             echo "in the app."
           } > /tmp/pr_body.txt
-          gh pr create --base main --title "Trust list re-pin $(date +%F)" --body-file /tmp/pr_body.txt
+          gh pr create --base main --title "Trust list re-pin $today" --body-file /tmp/pr_body.txt
