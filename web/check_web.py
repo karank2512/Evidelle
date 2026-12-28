@@ -54,15 +54,31 @@ def main():
     # workflow updates it when upstream lists change)
     pins = json.loads((HERE / "pins.json").read_text())
 
-    # trust module regenerates identically
-    r = subprocess.run([sys.executable, str(HERE / "build_trust_module.py"), "--fetched", "2026-11-27"],
-                       capture_output=True, text=True, cwd=str(HERE))
-    check("build_trust_module.py runs", r.returncode == 0, r.stderr.strip()[:200])
-    if r.returncode == 0:
-        # --fetched fixes the recorded date so regeneration is reproducible for this pin
-        check("trust-anchors.js records pinned hashes",
-              '"sha256": "' + pins["trust/C2PA-TRUST-LIST.pem"] + '"'
-              in (HERE / "trust-anchors.js").read_text())
+    # trust module regenerates identically without overwriting its recorded fetched date
+    trust_js = HERE / "trust-anchors.js"
+    before = trust_js.read_bytes()
+    fetched_dates = re.findall(r'"fetched": "(\d{4}-\d{2}-\d{2})"', before.decode("utf-8"))
+    check("trust-anchors.js records fetched date",
+          len(fetched_dates) == 3 and len(set(fetched_dates)) == 1,
+          "expected 3 identical YYYY-MM-DD fetched dates, got %r" % (fetched_dates,))
+    if len(fetched_dates) == 3 and len(set(fetched_dates)) == 1:
+        try:
+            r = subprocess.run(
+                [sys.executable, str(HERE / "build_trust_module.py"), "--fetched", fetched_dates[0]],
+                capture_output=True, text=True, cwd=str(HERE))
+            check("build_trust_module.py runs", r.returncode == 0, r.stderr.strip()[:200])
+            if r.returncode == 0:
+                after = trust_js.read_bytes()
+                check("trust-anchors.js regenerates byte-identically", after == before,
+                      "re-run python3 web/build_trust_module.py --fetched %s" % fetched_dates[0])
+                after_text = after.decode("utf-8")
+                for rel in ("trust/C2PA-TRUST-LIST.pem", "trust/C2PA-TSA-TRUST-LIST.pem",
+                            "trust/C2PA-INTERIM-TRUST-LIST.pem"):
+                    check("trust-anchors.js records " + rel,
+                          '"sha256": "' + pins[rel] + '"' in after_text)
+        finally:
+            if not trust_js.exists() or trust_js.read_bytes() != before:
+                trust_js.write_bytes(before)
     for rel, want in pins.items():
         p = HERE / rel
         check("sha256 " + rel, p.is_file() and sha256(p) == want)
