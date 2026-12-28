@@ -38,8 +38,8 @@ Only the `from` strings changed:
 
 | File | Source | SHA-256 | Contents |
 |---|---|---|---|
-| `trust/C2PA-TRUST-LIST.pem` | `github.com/c2pa-org/conformance-public` | `95df1be27ad4a45f498855baadd2050de1e3e0aa04ed2a23fc3ff79c60fa4ca3` | 34 signing CAs — official conformance list (Adobe Inspect) |
-| `trust/C2PA-TSA-TRUST-LIST.pem` | same repo | `619fc492f0784279d4b13894fadba0ff3c37b734e3d80e28e84774acd332b938` | 24 timestamp authorities |
+| `trust/C2PA-TRUST-LIST.pem` | `github.com/c2pa-org/conformance-public` | `95df1be27ad4a45f498855baadd2050de1e3e0aa04ed2a23fc3ff79c60fa4ca3` | 38 signing CAs — official conformance list (Adobe Inspect) |
+| `trust/C2PA-TSA-TRUST-LIST.pem` | same repo | `619fc492f0784279d4b13894fadba0ff3c37b734e3d80e28e84774acd332b938` | 26 timestamp authorities |
 | `trust/C2PA-INTERIM-TRUST-LIST.pem` | `contentcredentials.org/trust/anchors.pem` | `db57e50b9bd4e4c786cbb91f38fd85e2af6a9d5412438a8cddcc42688df07ae5` | 27 CAs — frozen interim list (what verify.contentauthenticity.org uses) |
 | `trust/c2pa-interim-eku-store.cfg` | fetched by pinned `c2patool init trust --legacy` | `1044c30a906b0c9cbe28b4a4c0002ca56a718f0ae22b9af83238543a07d0e718` | EKU store for the interim list |
 
